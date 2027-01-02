@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,7 +22,10 @@ import (
 	"github.com/OpenKodo/kodo/internal/skills"
 )
 
-const maxOutputBytes = 6144 // Cap tool output to protect KV prefix cache from bloat
+const (
+	maxOutputBytes   = 6144            // Cap tool output to protect KV prefix cache from bloat
+	maxReadFileBytes = 5 * 1024 * 1024 // Guard against unbounded memory reads on huge files
+)
 
 // ReadCache deduplicates repeated read_file calls on unchanged files within a thread,
 // saving 25–40% of redundant input tokens on multi-step coding sessions.
@@ -604,6 +609,12 @@ func execReadFile(root string, rc *ReadCache, rel string, startLine, endLine int
 	if err != nil {
 		return ExecResult{}, err
 	}
+	if info.IsDir() {
+		return ExecResult{}, errors.New("path is a directory; use list_files instead")
+	}
+	if info.Size() > maxReadFileBytes {
+		return ExecResult{}, fmt.Errorf("file too large (%d bytes > %d bytes limit); read smaller files or use grep_search/run_shell", info.Size(), maxReadFileBytes)
+	}
 
 	key := fmt.Sprintf("%s|%d|%d", p, startLine, endLine)
 	if rc != nil {
@@ -622,6 +633,13 @@ func execReadFile(root string, rc *ReadCache, rel string, startLine, endLine int
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return ExecResult{}, err
+	}
+	sampleLen := len(data)
+	if sampleLen > 8192 {
+		sampleLen = 8192
+	}
+	if bytes.IndexByte(data[:sampleLen], 0) >= 0 {
+		return ExecResult{}, fmt.Errorf("cannot read binary file %s", rel)
 	}
 	lines := strings.Split(string(data), "\n")
 	if startLine < 1 {
@@ -678,6 +696,9 @@ func execEditFile(root, rel, target, replacement string) (string, string, error)
 	if target == "" || !strings.Contains(src, target) {
 		return "", "", errors.New("target snippet not found in file")
 	}
+	if count := strings.Count(src, target); count > 1 {
+		return "", "", fmt.Errorf("target snippet matched %d locations in %s; include more surrounding context to make it unique", count, rel)
+	}
 	mode := os.FileMode(0o644)
 	if info, statErr := os.Stat(p); statErr == nil {
 		mode = info.Mode().Perm()
@@ -700,18 +721,132 @@ func execGrep(ctx context.Context, root, query, rel string) (string, error) {
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	var cmd *exec.Cmd
 	if _, err := exec.LookPath("rg"); err == nil {
-		cmd = exec.CommandContext(tctx, "rg", "-n", "--max-count", "40", "-e", query, "--", p)
-	} else {
-		cmd = exec.CommandContext(tctx, "grep", "-rn", "-e", query, "--", p)
+		cmd := exec.CommandContext(tctx, "rg", "-n", "--max-count", "40", "-e", query, "--", p)
+		procutil.HideWindow(cmd)
+		buf := NewBoundedHeadTailBuffer(maxOutputBytes * 2)
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+		runErr := cmd.Run()
+		out := buf.String()
+		if runErr == nil {
+			if strings.TrimSpace(out) == "" {
+				return "no matches found", nil
+			}
+			return out, nil
+		}
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) && ee.ExitCode() == 1 && strings.TrimSpace(out) == "" {
+			return "no matches found", nil
+		}
+		if tctx.Err() != nil {
+			return "", fmt.Errorf("grep_search timed out or cancelled: %w", tctx.Err())
+		}
+		if trimmed := strings.TrimSpace(out); trimmed != "" {
+			return "", fmt.Errorf("grep_search failed (%v): %s", runErr, trimmed)
+		}
+		return "", fmt.Errorf("grep_search failed: %w", runErr)
 	}
-	procutil.HideWindow(cmd)
-	out, err := cmd.CombinedOutput()
-	if err != nil && len(out) == 0 {
+
+	return execGrepPureGo(tctx, p, query)
+}
+
+func execGrepPureGo(ctx context.Context, targetPath, query string) (string, error) {
+	re, err := regexp.Compile(query)
+	if err != nil {
+		return "", fmt.Errorf("invalid search pattern: %w", err)
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return "", err
+	}
+
+	const (
+		maxFileSize     = 2 * 1024 * 1024
+		maxPerFileMatch = 40
+		maxTotalMatches = 200
+	)
+	var b strings.Builder
+	totalMatches := 0
+
+	scanFile := func(fp string, singleFile bool) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fi, statErr := os.Stat(fp)
+		if statErr != nil || fi.IsDir() || fi.Size() > maxFileSize {
+			return nil
+		}
+		data, readErr := os.ReadFile(fp)
+		if readErr != nil {
+			return nil
+		}
+		sampleLen := len(data)
+		if sampleLen > 8192 {
+			sampleLen = 8192
+		}
+		if bytes.IndexByte(data[:sampleLen], 0) >= 0 {
+			return nil
+		}
+		lines := bytes.Split(data, []byte{'\n'})
+		perFile := 0
+		for idx, rawLine := range lines {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			line := strings.TrimSuffix(string(rawLine), "\r")
+			if re.MatchString(line) {
+				if singleFile {
+					fmt.Fprintf(&b, "%d:%s\n", idx+1, line)
+				} else {
+					fmt.Fprintf(&b, "%s:%d:%s\n", fp, idx+1, line)
+				}
+				perFile++
+				totalMatches++
+				if perFile >= maxPerFileMatch || totalMatches >= maxTotalMatches {
+					break
+				}
+			}
+		}
+		return nil
+	}
+
+	if !info.IsDir() {
+		if err := scanFile(targetPath, true); err != nil {
+			return "", err
+		}
+	} else {
+		walkErr := filepath.WalkDir(targetPath, func(fp string, d fs.DirEntry, werr error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if werr != nil {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if fp != targetPath && (name == ".git" || name == "node_modules" || name == "dist" || name == "bin" || name == ".kodo-worktrees" || name == "target") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if err := scanFile(fp, false); err != nil {
+				return err
+			}
+			if totalMatches >= maxTotalMatches {
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		if walkErr != nil && !errors.Is(walkErr, filepath.SkipAll) {
+			return "", walkErr
+		}
+	}
+
+	if totalMatches == 0 {
 		return "no matches found", nil
 	}
-	return string(out), nil
+	return b.String(), nil
 }
 
 func execReadSkill(root, name string) (string, error) {

@@ -26,6 +26,11 @@ func TestSmartAutoRejectsShellMetacharactersAndDangerousFlags(t *testing.T) {
 		"go build -o /tmp/hijack ./...",
 		"git diff --ext-diff",
 		"git -c core.sshCommand=sh status",
+		"git branch -D main",
+		"git branch -d feat",
+		"git branch -m a b",
+		"git branch newbranch",
+		"git diff --no-index /etc/passwd /dev/null",
 		"time rm -rf .",
 		"lsof -i",
 	}
@@ -36,6 +41,9 @@ func TestSmartAutoRejectsShellMetacharactersAndDangerousFlags(t *testing.T) {
 		if !NeedsApproval("auto", "run_shell", `{"command":`+quoteJSON(c)+`}`) {
 			t.Fatalf("SECURITY REGRESSION: NeedsApproval(auto) failed to require approval for %q", c)
 		}
+	}
+	if !IsSafeReadOrTestCommand("git branch --show-current") {
+		t.Fatalf("expected read-only 'git branch --show-current' to remain auto-approved")
 	}
 
 	// Compound commands must not produce misleading single-command allowlist prefixes.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -10,6 +11,10 @@ import (
 // Any shell metacharacter (; & | > < ` $ ( ) { } \ * ? [ ] ! #), newline, control character,
 // leading ENV=val override, or path-qualified binary in argv[0] is rejected.
 func TokenizeSingleCommand(raw string) ([]string, bool) {
+	return tokenizeSingleCommandForOS(raw, runtime.GOOS)
+}
+
+func tokenizeSingleCommandForOS(raw, goos string) ([]string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, false
@@ -41,6 +46,12 @@ func TokenizeSingleCommand(raw string) ([]string, bool) {
 			case '$', '`', '\\':
 				// Command/parameter expansion and escapes execute inside double quotes in /bin/sh.
 				return nil, false
+			case '%':
+				// cmd.exe expands %VAR% even inside double quotes.
+				if goos == "windows" {
+					return nil, false
+				}
+				cur.WriteRune(r)
 			default:
 				cur.WriteRune(r)
 			}
@@ -60,6 +71,13 @@ func TokenizeSingleCommand(raw string) ([]string, bool) {
 				hasToken = true
 			case ';', '&', '|', '>', '<', '`', '$', '(', ')', '{', '}', '\\', '*', '?', '[', ']', '!', '#':
 				return nil, false
+			case '%', '^':
+				// Block cmd.exe %VAR% expansion and ^ escape metacharacters on Windows.
+				if goos == "windows" {
+					return nil, false
+				}
+				cur.WriteRune(r)
+				hasToken = true
 			case '~':
 				// Reject tilde expansion at the start of a token or after '=' / ':' (e.g. --out=~/x).
 				if !hasToken {
@@ -134,6 +152,16 @@ func HasDangerousCommandFlags(tokens []string) bool {
 		if len(tokens) < 2 || strings.HasPrefix(tokens[1], "-") {
 			return true
 		}
+		sub := strings.ToLower(tokens[1])
+		for _, arg := range tokens[2:] {
+			lower := strings.ToLower(arg)
+			if lower == "--no-index" || strings.HasPrefix(lower, "--no-index=") {
+				return true
+			}
+		}
+		if sub == "branch" && isDangerousGitBranch(tokens[2:]) {
+			return true
+		}
 	case "find":
 		// Reject absolute or parent-traversal search roots before the first predicate flag.
 		for _, arg := range tokens[1:] {
@@ -160,6 +188,66 @@ func HasDangerousCommandFlags(tokens []string) bool {
 		}
 	}
 
+	return false
+}
+
+func isDangerousGitBranch(args []string) bool {
+	listMode := false
+	expectFilterValue := false
+
+	for _, arg := range args {
+		if arg == "--" {
+			// `--` can introduce positional branch names for creation/deletion.
+			return true
+		}
+		if strings.HasPrefix(arg, "-") {
+			expectFilterValue = false
+			lower := strings.ToLower(arg)
+			flagName := lower
+			hasEq := false
+			if eq := strings.IndexByte(flagName, '='); eq >= 0 {
+				flagName = flagName[:eq]
+				hasEq = true
+			}
+
+			if strings.HasPrefix(arg, "--") {
+				switch flagName {
+				case "--delete", "--force", "--move", "--copy",
+					"--set-upstream-to", "--unset-upstream",
+					"--edit-description", "--track", "--no-track",
+					"--create-reflog":
+					return true
+				case "--list":
+					listMode = true
+				case "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+					"--sort", "--format", "--abbrev", "--color", "--column":
+					if !hasEq {
+						expectFilterValue = true
+					}
+				}
+			} else {
+				for _, r := range arg[1:] {
+					switch r {
+					case 'd', 'D', 'f', 'F', 'm', 'M', 'c', 'C', 'u', 'U', 't':
+						return true
+					case 'l':
+						listMode = true
+					}
+				}
+			}
+			continue
+		}
+
+		if expectFilterValue {
+			expectFilterValue = false
+			continue
+		}
+		if listMode {
+			continue
+		}
+		// Any non-flag positional argument outside read-only filters creates or mutates a branch.
+		return true
+	}
 	return false
 }
 

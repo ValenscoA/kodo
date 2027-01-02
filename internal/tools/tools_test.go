@@ -84,3 +84,94 @@ func TestBoundedHeadTailBufferCapsMemory(t *testing.T) {
 		t.Fatalf("expected truncation notice in output, got %q", out)
 	}
 }
+
+func TestEditFileRejectsAmbiguousTarget(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "dup.txt")
+	orig := "alpha\nrepeated line\nbeta\nrepeated line\n"
+	if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rc := NewReadCache()
+	_, err := Execute(context.Background(), dir, rc, "edit_file", `{"path":"dup.txt","target":"repeated line","replacement":"unique"}`)
+	if err == nil || !strings.Contains(err.Error(), "2 locations") {
+		t.Fatalf("expected ambiguous edit_file rejection mentioning 2 locations, got %v", err)
+	}
+	after, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != orig {
+		t.Fatalf("expected file untouched after ambiguous edit rejection")
+	}
+}
+
+func TestReadFileRejectsBinaryAndOversize(t *testing.T) {
+	dir := t.TempDir()
+	rc := NewReadCache()
+	ctx := context.Background()
+
+	binPath := filepath.Join(dir, "bin.dat")
+	if err := os.WriteFile(binPath, []byte{'a', 'b', 0x00, 'c'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(ctx, dir, rc, "read_file", `{"path":"bin.dat"}`); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("expected binary read_file rejection, got %v", err)
+	}
+
+	hugePath := filepath.Join(dir, "huge.txt")
+	f, err := os.Create(hugePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxReadFileBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := Execute(ctx, dir, rc, "read_file", `{"path":"huge.txt"}`); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected oversize read_file rejection, got %v", err)
+	}
+}
+
+func TestExecGrepPureGo(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("needle_in_git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{'n', 'e', 'e', 'd', 'l', 'e', 0x00}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src", "app.go"), []byte("package main\n// needle_target\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execGrepPureGo(context.Background(), dir, "needle_")
+	if err != nil {
+		t.Fatalf("execGrepPureGo failed: %v", err)
+	}
+	if !strings.Contains(out, "needle_target") {
+		t.Fatalf("expected match in src/app.go, got %q", out)
+	}
+	if strings.Contains(out, "needle_in_git") {
+		t.Fatalf("expected .git directory skipped, got %q", out)
+	}
+
+	noMatch, err := execGrepPureGo(context.Background(), dir, "definitely_absent_token")
+	if err != nil || noMatch != "no matches found" {
+		t.Fatalf("expected 'no matches found', got %q err=%v", noMatch, err)
+	}
+
+	if _, err := execGrepPureGo(context.Background(), dir, "[unclosed"); err == nil {
+		t.Fatalf("expected invalid regex error from execGrepPureGo")
+	}
+	if _, err := Execute(context.Background(), dir, NewReadCache(), "grep_search", `{"query":"[unclosed","path":"."}`); err == nil {
+		t.Fatalf("expected grep_search not to mask invalid regex errors")
+	}
+}

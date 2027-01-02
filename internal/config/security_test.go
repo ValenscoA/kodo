@@ -12,6 +12,7 @@ func TestShellAllowlistRejectsMetacharactersAndDangerousFlags(t *testing.T) {
 	cfg := Default()
 	ws := t.TempDir()
 	cfg.AllowCommandPrefix(ws, "pnpm exec vitest")
+	cfg.AllowCommandPrefix(ws, "git branch")
 
 	bypasses := []string{
 		"git status && touch /tmp/kodo-pwn",
@@ -31,6 +32,13 @@ func TestShellAllowlistRejectsMetacharactersAndDangerousFlags(t *testing.T) {
 		"git -c core.pager=sh status",
 		"git diff --ext-diff",
 		"git diff --output=/tmp/leak",
+		"git diff --no-index /etc/passwd /dev/null",
+		"git branch -D main",
+		"git branch -d feat",
+		"git branch -m old new",
+		"git branch -f main HEAD~1",
+		"git branch newbranch",
+		"git branch --delete main",
 		"GOFLAGS=-exec=sh go test ./...",
 		"./git status",
 		"/tmp/git status",
@@ -41,11 +49,27 @@ func TestShellAllowlistRejectsMetacharactersAndDangerousFlags(t *testing.T) {
 		}
 	}
 
+	// Windows cmd.exe metacharacters (%VAR% and ^) must be rejected by Windows command tokenizer.
+	for _, winUnsafe := range []string{
+		"echo %SECRET%",
+		`echo "%SECRET%"`,
+		"echo a^b",
+	} {
+		if _, ok := tokenizeSingleCommandForOS(winUnsafe, "windows"); ok {
+			t.Fatalf("SECURITY REGRESSION: tokenizeSingleCommandForOS(windows) accepted %q", winUnsafe)
+		}
+	}
+	// Unix keeps % format placeholders working (e.g. git log --format=%H).
+	if _, ok := tokenizeSingleCommandForOS("git log --format=%H", "linux"); !ok {
+		t.Fatalf("expected git log --format=%%H to tokenize cleanly on Unix")
+	}
+
 	// Unsafe prefixes themselves cannot be added to allowlists.
 	before := len(cfg.SafeCommandAllowlist)
 	cfg.AllowCommandPrefix("", "git status && rm")
 	cfg.AllowCommandPrefix("", "git")
 	cfg.AllowCommandPrefix("", "find . -delete")
+	cfg.AllowCommandPrefix("", "git branch -D")
 	if len(cfg.SafeCommandAllowlist) != before {
 		t.Fatalf("AllowCommandPrefix accepted unsafe prefix: %v", cfg.SafeCommandAllowlist)
 	}
@@ -54,6 +78,11 @@ func TestShellAllowlistRejectsMetacharactersAndDangerousFlags(t *testing.T) {
 	legit := []string{
 		"git status",
 		"git diff HEAD~1",
+		"git branch",
+		"git branch -a",
+		"git branch -vv",
+		"git branch --show-current",
+		"git branch --list 'feat*'",
 		"go test -race -count=1 ./...",
 		"pnpm exec vitest run src/app.test.ts",
 	}
