@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"strings"
+	"time"
 
 	"github.com/OpenKodo/kodo/internal/terminal"
 	ghostty "github.com/egoist/mygo/plugins/terminal"
@@ -106,13 +107,26 @@ func newPTYTab(id, title, dir string, dark bool, codeFont string, onInvalidate f
 	return tab
 }
 
+// ghosttyCloseWait bounds how long Close waits for the shell to exit after
+// the terminal hangs it up. mygo kills a program that ignores the hangup after
+// 2s, so 3s covers that and the process teardown.
+const ghosttyCloseWait = 3 * time.Second
+
 func (tab *PTYTab) Close() {
 	if tab == nil {
 		return
 	}
 	if tab.Ghostty != nil {
-		_ = tab.Ghostty.Close()
+		gt := tab.Ghostty
 		tab.Ghostty = nil
+		_ = gt.Close()
+		// Terminal.Close returns as soon as it hangs the process up; the shell
+		// can still write to $HOME (e.g. macOS zsh session history) while it
+		// exits. Wait for it so teardown cannot race those writes.
+		select {
+		case <-gt.Done():
+		case <-time.After(ghosttyCloseWait):
+		}
 	}
 	if tab.Session != nil {
 		tab.Session.Close()

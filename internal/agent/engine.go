@@ -1157,10 +1157,11 @@ func (e *Engine) SelectPTYTab(threadID string, idx int) {
 }
 
 func (e *Engine) ClosePTYTab(threadID string, idx int) {
+	var closing *PTYTab
 	e.mu.Lock()
 	for _, t := range e.Threads {
 		if t.ID == threadID && idx >= 0 && idx < len(t.PTYTabs) {
-			t.PTYTabs[idx].Close()
+			closing = t.PTYTabs[idx]
 			t.PTYTabs = append(t.PTYTabs[:idx], t.PTYTabs[idx+1:]...)
 			if t.ActivePTY >= len(t.PTYTabs) {
 				t.ActivePTY = len(t.PTYTabs) - 1
@@ -1172,6 +1173,10 @@ func (e *Engine) ClosePTYTab(threadID string, idx int) {
 		}
 	}
 	e.mu.Unlock()
+	// Close waits for the shell to exit, so never hold e.mu across it.
+	if closing != nil {
+		closing.Close()
+	}
 	e.notify()
 }
 
@@ -1196,12 +1201,15 @@ func (e *Engine) ClearPTY(threadID string) {
 func (e *Engine) CloseAll() {
 	e.CancelOpenKodoBrowserLogin()
 	e.mu.Lock()
+	var tabs []*PTYTab
 	for _, t := range e.Threads {
-		for _, tab := range t.PTYTabs {
-			tab.Close()
-		}
+		tabs = append(tabs, t.PTYTabs...)
 	}
 	e.mu.Unlock()
+	// Close waits for each shell to exit, so never hold e.mu across it.
+	for _, tab := range tabs {
+		tab.Close()
+	}
 	if e.MCP != nil {
 		e.MCP.Close()
 	}
