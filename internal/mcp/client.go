@@ -61,12 +61,18 @@ type ServerStatus struct {
 }
 
 type stdioClient struct {
-	name   string
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	mu     sync.Mutex
-	nextID atomic.Int64
+	name      string
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    *bufio.Reader
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[int64]chan rpcResp
+	closedCh  chan struct{}
+	readErr   error
+	waitDone  chan struct{}
+	closeOnce sync.Once
+	nextID    atomic.Int64
 }
 
 type rpcReq struct {
@@ -320,10 +326,11 @@ func (m *Manager) LoadAndConnectWithTrust(ctx context.Context, workspace string,
 	}
 	ordered = append(ordered, blockedExtras...)
 
-	var statuses []ServerStatus
-	var allTools []ToolInfo
+	statuses := make([]ServerStatus, len(ordered))
+	perServerTools := make([][]ToolInfo, len(ordered))
+	var wg sync.WaitGroup
 
-	for _, item := range ordered {
+	for i, item := range ordered {
 		cfg := item.cfg
 		st := ServerStatus{
 			Name:      item.name,
@@ -336,27 +343,36 @@ func (m *Manager) LoadAndConnectWithTrust(ctx context.Context, workspace string,
 		}
 		if item.untrusted {
 			st.Error = "Blocked: workspace .mcp.json requires explicit workspace trust"
-			statuses = append(statuses, st)
+			statuses[i] = st
 			continue
 		}
 		if cfg.Disabled {
-			statuses = append(statuses, st)
+			statuses[i] = st
 			continue
 		}
-		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		sc, tools, err := startServer(tctx, item.name, cfg)
-		cancel()
-		if err != nil {
-			st.Error = err.Error()
-			statuses = append(statuses, st)
-			continue
-		}
-		m.mu.Lock()
-		m.clients[item.name] = sc
-		m.mu.Unlock()
-		st.Connected = true
-		st.ToolCount = len(tools)
-		statuses = append(statuses, st)
+		statuses[i] = st
+		wg.Add(1)
+		go func(idx int, srvName string, srvCfg ServerConfig) {
+			defer wg.Done()
+			tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			sc, tools, err := startServer(tctx, srvName, srvCfg)
+			cancel()
+			if err != nil {
+				statuses[idx].Error = err.Error()
+				return
+			}
+			m.mu.Lock()
+			m.clients[srvName] = sc
+			m.mu.Unlock()
+			statuses[idx].Connected = true
+			statuses[idx].ToolCount = len(tools)
+			perServerTools[idx] = tools
+		}(i, item.name, cfg)
+	}
+	wg.Wait()
+
+	var allTools []ToolInfo
+	for _, tools := range perServerTools {
 		allTools = append(allTools, tools...)
 	}
 
@@ -445,35 +461,44 @@ func (m *Manager) CallTool(ctx context.Context, fullName, argsJSON string) (stri
 		return "", err
 	}
 	var res struct {
+		IsError bool `json:"isError"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if err := json.Unmarshal(raw, &res); err == nil && len(res.Content) > 0 {
+	if err := json.Unmarshal(raw, &res); err == nil {
 		var b strings.Builder
 		for _, item := range res.Content {
 			if item.Text != "" {
 				b.WriteString(item.Text + "\n")
 			}
 		}
-		return strings.TrimSpace(b.String()), nil
+		text := strings.TrimSpace(b.String())
+		if res.IsError {
+			if text == "" {
+				text = strings.TrimSpace(string(raw))
+			}
+			return "", fmt.Errorf("MCP tool %s error: %s", toolName, text)
+		}
+		if len(res.Content) > 0 {
+			return text, nil
+		}
 	}
 	return string(raw), nil
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	clients := make([]*stdioClient, 0, len(m.clients))
 	for _, sc := range m.clients {
-		if sc.stdin != nil {
-			_ = sc.stdin.Close()
-		}
-		if sc.cmd != nil && sc.cmd.Process != nil {
-			_ = sc.cmd.Process.Kill()
-		}
+		clients = append(clients, sc)
 	}
 	m.clients = map[string]*stdioClient{}
+	m.mu.Unlock()
+	for _, sc := range clients {
+		sc.close()
+	}
 }
 
 // LoadWorkspaceConfigs parses <workspace>/.mcp.json without executing anything,
@@ -530,12 +555,7 @@ func startServer(ctx context.Context, name string, cfg ServerConfig) (*stdioClie
 		return nil, nil, err
 	}
 
-	sc := &stdioClient{
-		name:   name,
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewReaderSize(stdout, 256*1024),
-	}
+	sc := newStdioClient(name, cmd, stdin, stdout)
 
 	_, err = sc.call(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
@@ -543,14 +563,14 @@ func startServer(ctx context.Context, name string, cfg ServerConfig) (*stdioClie
 		"clientInfo":      map[string]any{"name": "kodo", "version": "0.4.0"},
 	})
 	if err != nil {
-		_ = cmd.Process.Kill()
+		sc.close()
 		return nil, nil, fmt.Errorf("initialize failed: %w", err)
 	}
 	_ = sc.notify("notifications/initialized", map[string]any{})
 
 	rawTools, err := sc.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
-		_ = cmd.Process.Kill()
+		sc.close()
 		return nil, nil, fmt.Errorf("tools/list failed: %w", err)
 	}
 
@@ -562,7 +582,7 @@ func startServer(ctx context.Context, name string, cfg ServerConfig) (*stdioClie
 		} `json:"tools"`
 	}
 	if err := json.Unmarshal(rawTools, &parsed); err != nil {
-		_ = cmd.Process.Kill()
+		sc.close()
 		return nil, nil, err
 	}
 
@@ -579,62 +599,156 @@ func startServer(ctx context.Context, name string, cfg ServerConfig) (*stdioClie
 	return sc, out, nil
 }
 
+func newStdioClient(name string, cmd *exec.Cmd, stdin io.WriteCloser, stdout io.Reader) *stdioClient {
+	sc := &stdioClient{
+		name:     name,
+		cmd:      cmd,
+		stdin:    stdin,
+		stdout:   bufio.NewReaderSize(stdout, 256*1024),
+		pending:  map[int64]chan rpcResp{},
+		closedCh: make(chan struct{}),
+		waitDone: make(chan struct{}),
+	}
+	go sc.readLoop()
+	return sc
+}
+
+func (sc *stdioClient) readLoop() {
+	defer close(sc.waitDone)
+	var readErr error
+	for {
+		line, err := sc.stdout.ReadBytes('\n')
+		if len(line) > 0 {
+			var r rpcResp
+			if json.Unmarshal(line, &r) == nil && r.ID != 0 {
+				sc.pendingMu.Lock()
+				ch, ok := sc.pending[r.ID]
+				if ok {
+					delete(sc.pending, r.ID)
+				}
+				sc.pendingMu.Unlock()
+				if ok {
+					ch <- r
+				}
+			}
+		}
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
+
+	sc.pendingMu.Lock()
+	sc.readErr = readErr
+	for id, ch := range sc.pending {
+		delete(sc.pending, id)
+		close(ch)
+	}
+	close(sc.closedCh)
+	sc.pendingMu.Unlock()
+
+	if sc.cmd != nil {
+		_ = sc.cmd.Wait()
+	}
+}
+
+func (sc *stdioClient) close() {
+	sc.closeOnce.Do(func() {
+		if sc.cmd != nil && sc.cmd.Process != nil {
+			_ = sc.cmd.Process.Kill()
+		}
+		if sc.stdin != nil {
+			_ = sc.stdin.Close()
+		}
+	})
+	if sc.waitDone != nil {
+		select {
+		case <-sc.waitDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 func (sc *stdioClient) notify(method string, params any) error {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
 	b, err := json.Marshal(rpcReq{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
 		return err
 	}
+	sc.writeMu.Lock()
 	_, err = sc.stdin.Write(append(b, '\n'))
+	sc.writeMu.Unlock()
 	return err
 }
 
 func (sc *stdioClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
 	id := sc.nextID.Add(1)
 	b, err := json.Marshal(rpcReq{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := sc.stdin.Write(append(b, '\n')); err != nil {
-		return nil, err
-	}
 
-	type readRes struct {
-		resp rpcResp
-		err  error
-	}
-	ch := make(chan readRes, 1)
-	go func() {
-		for {
-			line, err := sc.stdout.ReadBytes('\n')
-			if err != nil {
-				ch <- readRes{err: err}
-				return
-			}
-			var r rpcResp
-			if err := json.Unmarshal(line, &r); err != nil {
-				continue
-			}
-			if r.ID == id {
-				ch <- readRes{resp: r}
-				return
-			}
+	ch := make(chan rpcResp, 1)
+	sc.pendingMu.Lock()
+	select {
+	case <-sc.closedCh:
+		rerr := sc.readErr
+		sc.pendingMu.Unlock()
+		if rerr == nil {
+			rerr = io.EOF
 		}
+		return nil, rerr
+	default:
+	}
+	sc.pending[id] = ch
+	sc.pendingMu.Unlock()
+
+	defer func() {
+		sc.pendingMu.Lock()
+		delete(sc.pending, id)
+		sc.pendingMu.Unlock()
 	}()
+
+	sc.writeMu.Lock()
+	_, werr := sc.stdin.Write(append(b, '\n'))
+	sc.writeMu.Unlock()
+	if werr != nil {
+		return nil, werr
+	}
 
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case rr := <-ch:
-		if rr.err != nil {
-			return nil, rr.err
+	case r, ok := <-ch:
+		if !ok {
+			sc.pendingMu.Lock()
+			rerr := sc.readErr
+			sc.pendingMu.Unlock()
+			if rerr == nil {
+				rerr = io.EOF
+			}
+			return nil, rerr
 		}
-		if rr.resp.Error != nil {
-			return nil, fmt.Errorf("rpc error %d: %s", rr.resp.Error.Code, rr.resp.Error.Message)
+		if r.Error != nil {
+			return nil, fmt.Errorf("rpc error %d: %s", r.Error.Code, r.Error.Message)
 		}
-		return rr.resp.Result, nil
+		return r.Result, nil
+	case <-sc.closedCh:
+		select {
+		case r, ok := <-ch:
+			if ok {
+				if r.Error != nil {
+					return nil, fmt.Errorf("rpc error %d: %s", r.Error.Code, r.Error.Message)
+				}
+				return r.Result, nil
+			}
+		default:
+		}
+		sc.pendingMu.Lock()
+		rerr := sc.readErr
+		sc.pendingMu.Unlock()
+		if rerr == nil {
+			rerr = io.EOF
+		}
+		return nil, rerr
 	}
 }

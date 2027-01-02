@@ -10,9 +10,74 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+var retryBaseDelay = 500 * time.Millisecond
+
+const maxRetryAttempts = 3
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, 529:
+		return true
+	default:
+		return false
+	}
+}
+
+func retryDelay(retryAfter string, attempt int) time.Duration {
+	if ra := strings.TrimSpace(retryAfter); ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil {
+			if secs < 0 {
+				secs = 0
+			}
+			d := time.Duration(secs) * time.Second
+			if d > 10*time.Second {
+				d = 10 * time.Second
+			}
+			return d
+		}
+	}
+	d := retryBaseDelay << attempt
+	if d > 10*time.Second {
+		d = 10 * time.Second
+	}
+	return d
+}
+
+func doRequestWithRetry(ctx context.Context, httpClient *http.Client, makeReq func() (*http.Request, error)) (*http.Response, error) {
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	}
+	for attempt := 0; attempt < maxRetryAttempts; attempt++ {
+		req, err := makeReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !isRetryableStatus(resp.StatusCode) || attempt == maxRetryAttempts-1 {
+			return resp, nil
+		}
+		delay := retryDelay(resp.Header.Get("Retry-After"), attempt)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, errors.New("request failed after retries")
+}
 
 type ContentPart struct {
 	Type     string    `json:"type"` // "text" or "image_url"
@@ -308,25 +373,22 @@ func (c *Client) streamOpenAIChat(ctx context.Context, baseURL, apiKey string, o
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("User-Agent", "kodo-client/0.4")
-	if opts.CacheKey != "" && (opts.ProviderID == "openkodo" || opts.ProviderID == "") {
-		req.Header.Set("X-OpenKodo-Cache-Key", opts.CacheKey)
-	}
-
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{}
-	}
-	resp, err := httpClient.Do(req)
+	resp, err := doRequestWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("User-Agent", "kodo-client/0.4")
+		if opts.CacheKey != "" && (opts.ProviderID == "openkodo" || opts.ProviderID == "") {
+			req.Header.Set("X-OpenKodo-Cache-Key", opts.CacheKey)
+		}
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -440,8 +502,40 @@ func (c *Client) streamOpenAIChat(ctx context.Context, baseURL, apiKey string, o
 	return res, nil
 }
 
-// streamAnthropic implements native Anthropic /v1/messages SSE streaming (text, thinking, tool_use, prompt caching).
-func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, opts ChatOptions, messages []Message, tools []ToolDef, cb StreamCallbacks) (*StreamResult, error) {
+func contentToAnthropicBlocks(content any) []map[string]any {
+	switch v := content.(type) {
+	case []map[string]any:
+		return v
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []map[string]any{{"type": "text", "text": v}}
+	default:
+		return nil
+	}
+}
+
+func appendAnthropicMessage(anthMsgs []map[string]any, role string, content any) []map[string]any {
+	if n := len(anthMsgs); n > 0 && anthMsgs[n-1]["role"] == role {
+		prev := contentToAnthropicBlocks(anthMsgs[n-1]["content"])
+		curr := contentToAnthropicBlocks(content)
+		if len(curr) == 0 {
+			return anthMsgs
+		}
+		anthMsgs[n-1]["content"] = append(prev, curr...)
+		return anthMsgs
+	}
+	if blocks, ok := content.([]map[string]any); ok && len(blocks) == 0 {
+		return anthMsgs
+	}
+	return append(anthMsgs, map[string]any{
+		"role":    role,
+		"content": content,
+	})
+}
+
+func normalizeAnthropicMessages(messages []Message) ([]string, []map[string]any) {
 	var systemParts []string
 	var anthMsgs []map[string]any
 
@@ -458,17 +552,7 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 				"tool_use_id": m.ToolCallID,
 				"content":     m.Content,
 			}
-			// Merge consecutive tool_result blocks into a single user turn as required by Anthropic
-			if n := len(anthMsgs); n > 0 && anthMsgs[n-1]["role"] == "user" {
-				if prevArr, ok := anthMsgs[n-1]["content"].([]map[string]any); ok && len(prevArr) > 0 && prevArr[0]["type"] == "tool_result" {
-					anthMsgs[n-1]["content"] = append(prevArr, block)
-					continue
-				}
-			}
-			anthMsgs = append(anthMsgs, map[string]any{
-				"role":    "user",
-				"content": []map[string]any{block},
-			})
+			anthMsgs = appendAnthropicMessage(anthMsgs, "user", []map[string]any{block})
 			continue
 		}
 		if m.Role == "assistant" {
@@ -496,7 +580,7 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 				})
 			}
 			if len(blocks) > 0 {
-				anthMsgs = append(anthMsgs, map[string]any{"role": "assistant", "content": blocks})
+				anthMsgs = appendAnthropicMessage(anthMsgs, "assistant", blocks)
 			}
 			continue
 		}
@@ -524,11 +608,24 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 					}
 				}
 			}
-			anthMsgs = append(anthMsgs, map[string]any{"role": "user", "content": blocks})
+			anthMsgs = appendAnthropicMessage(anthMsgs, "user", blocks)
 		} else {
-			anthMsgs = append(anthMsgs, map[string]any{"role": "user", "content": m.Content})
+			anthMsgs = appendAnthropicMessage(anthMsgs, "user", m.Content)
 		}
 	}
+
+	if len(anthMsgs) > 0 && anthMsgs[0]["role"] == "assistant" {
+		anthMsgs = append([]map[string]any{
+			{"role": "user", "content": "Continue from the compacted prior context."},
+		}, anthMsgs...)
+	}
+
+	return systemParts, anthMsgs
+}
+
+// streamAnthropic implements native Anthropic /v1/messages SSE streaming (text, thinking, tool_use, prompt caching).
+func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, opts ChatOptions, messages []Message, tools []ToolDef, cb StreamCallbacks) (*StreamResult, error) {
+	systemParts, anthMsgs := normalizeAnthropicMessages(messages)
 
 	var anthTools []map[string]any
 	for _, td := range tools {
@@ -592,20 +689,17 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 		endpoint = baseURL
 	}
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{}
-	}
-	resp, err := httpClient.Do(req)
+	resp, err := doRequestWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -647,9 +741,10 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 			Index   int    `json:"index"`
 			Message *struct {
 				Usage struct {
-					InputTokens          int `json:"input_tokens"`
-					CacheReadInputTokens int `json:"cache_read_input_tokens"`
-					OutputTokens         int `json:"output_tokens"`
+					InputTokens              int `json:"input_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+					OutputTokens             int `json:"output_tokens"`
 				} `json:"usage"`
 			} `json:"message"`
 			ContentBlock *struct {
@@ -667,6 +762,10 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 			Usage *struct {
 				OutputTokens int `json:"output_tokens"`
 			} `json:"usage"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue
@@ -674,7 +773,7 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 		switch ev.Type {
 		case "message_start":
 			if ev.Message != nil {
-				res.Usage.PromptTokens = ev.Message.Usage.InputTokens + ev.Message.Usage.CacheReadInputTokens
+				res.Usage.PromptTokens = ev.Message.Usage.InputTokens + ev.Message.Usage.CacheCreationInputTokens + ev.Message.Usage.CacheReadInputTokens
 				res.Usage.CachedTokens = ev.Message.Usage.CacheReadInputTokens
 				res.Usage.CompletionTokens = ev.Message.Usage.OutputTokens
 			}
@@ -723,6 +822,11 @@ func (c *Client) streamAnthropic(ctx context.Context, baseURL, apiKey string, op
 				res.Usage.CompletionTokens = ev.Usage.OutputTokens
 				res.Usage.TotalTokens = res.Usage.PromptTokens + res.Usage.CompletionTokens
 			}
+		case "error":
+			if ev.Error != nil {
+				return nil, fmt.Errorf("Anthropic stream error (%s): %s", firstNonEmpty(ev.Error.Type, "unknown"), firstNonEmpty(ev.Error.Message, "stream failed"))
+			}
+			return nil, errors.New("Anthropic stream error")
 		}
 	}
 	if err := scanner.Err(); err != nil {
