@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/OpenKodo/kodo/internal/procutil"
 	"github.com/creack/pty"
@@ -24,6 +26,7 @@ type Session struct {
 	stdout   io.ReadCloser
 	buf      strings.Builder
 	closed   bool
+	waitDone chan struct{}
 	onUpdate func()
 }
 
@@ -60,6 +63,7 @@ func Start(dir string, onUpdate func()) (*Session, error) {
 			Dir:      resolved,
 			cmd:      cmd,
 			ptmx:     ptmx,
+			waitDone: make(chan struct{}),
 			onUpdate: onUpdate,
 		}
 		go s.readLoop(ptmx)
@@ -87,6 +91,7 @@ func Start(dir string, onUpdate func()) (*Session, error) {
 		cmd:      fbCmd,
 		stdin:    stdin,
 		stdout:   stdout,
+		waitDone: make(chan struct{}),
 		onUpdate: onUpdate,
 	}
 	go s.readLoop(stdout)
@@ -105,7 +110,30 @@ func resolveDir(dir string) string {
 	return "/"
 }
 
+func trimBufferToUTF8Boundary(str string, keepBytes int) string {
+	if len(str) <= keepBytes || keepBytes <= 0 {
+		return str
+	}
+	idx := len(str) - keepBytes
+	// Prefer starting on a clean line boundary so ANSI/UTF-8 sequences are never split.
+	if nl := strings.IndexByte(str[idx:], '\n'); nl >= 0 && nl < 256 {
+		return str[idx+nl+1:]
+	}
+	for idx < len(str) && !utf8.RuneStart(str[idx]) {
+		idx++
+	}
+	return str[idx:]
+}
+
 func (s *Session) readLoop(r io.Reader) {
+	defer func() {
+		if s.cmd != nil {
+			_ = s.cmd.Wait()
+		}
+		if s.waitDone != nil {
+			close(s.waitDone)
+		}
+	}()
 	tmp := make([]byte, 4096)
 	for {
 		n, err := r.Read(tmp)
@@ -114,9 +142,9 @@ func (s *Session) readLoop(r io.Reader) {
 			s.mu.Lock()
 			s.buf.WriteString(clean)
 			if s.buf.Len() > maxBufferBytes {
-				str := s.buf.String()
+				trimmed := trimBufferToUTF8Boundary(s.buf.String(), maxBufferBytes/2)
 				s.buf.Reset()
-				s.buf.WriteString(str[len(str)-maxBufferBytes/2:])
+				s.buf.WriteString(trimmed)
 			}
 			s.mu.Unlock()
 			if s.onUpdate != nil {
@@ -124,14 +152,15 @@ func (s *Session) readLoop(r io.Reader) {
 			}
 		}
 		if err != nil {
-			if err != io.EOF {
-				s.mu.Lock()
-				s.buf.WriteString("\n[terminal closed]\n")
+			s.mu.Lock()
+			wasClosed := s.closed
+			if !wasClosed {
 				s.closed = true
-				s.mu.Unlock()
-				if s.onUpdate != nil {
-					s.onUpdate()
-				}
+				s.buf.WriteString("\n[terminal closed]\n")
+			}
+			s.mu.Unlock()
+			if !wasClosed && s.onUpdate != nil {
+				s.onUpdate()
 			}
 			return
 		}
@@ -182,31 +211,48 @@ func (s *Session) Output() string {
 // The result is plain text: escape sequences are removed and backspaces are
 // resolved, so the payload sent to the chat never contains raw ANSI codes.
 func (s *Session) Tail(maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
 	out := strings.TrimSpace(PlainText(s.Output()))
-	if len(out) <= maxChars {
+	runes := []rune(out)
+	if len(runes) <= maxChars {
 		return out
 	}
-	return out[len(out)-maxChars:]
+	return string(runes[len(runes)-maxChars:])
 }
 
 func (s *Session) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 	s.closed = true
-	if s.ptmx != nil {
-		_ = s.ptmx.Close()
+	ptmx := s.ptmx
+	stdin := s.stdin
+	stdout := s.stdout
+	cmd := s.cmd
+	waitDone := s.waitDone
+	s.mu.Unlock()
+
+	if ptmx != nil {
+		_ = ptmx.Close()
 	}
-	if s.stdin != nil {
-		_ = s.stdin.Close()
+	if stdin != nil {
+		_ = stdin.Close()
 	}
-	if s.stdout != nil {
-		_ = s.stdout.Close()
+	if stdout != nil {
+		_ = stdout.Close()
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 

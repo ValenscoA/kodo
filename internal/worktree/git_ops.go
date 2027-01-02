@@ -70,19 +70,24 @@ func InspectGitStatus(dir string) DetailedGitStatus {
 		}
 	}
 
-	// Porcelain status
-	if pOut, err := runGit(dir, "status", "--porcelain=v1", "-uall"); err == nil {
-		for _, line := range strings.Split(strings.TrimRight(pOut, "\n"), "\n") {
-			if len(line) < 4 {
+	// Porcelain status (-z emits unquoted NUL-delimited paths, preserving spaces and non-ASCII filenames)
+	if pOut, err := runGit(dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"); err == nil {
+		records := strings.Split(pOut, "\x00")
+		for i := 0; i < len(records); i++ {
+			rec := records[i]
+			if len(rec) < 4 {
 				continue
 			}
-			x := line[0]
-			y := line[1]
-			rel := strings.TrimSpace(line[3:])
-			if idx := strings.Index(rel, " -> "); idx >= 0 {
-				rel = strings.TrimSpace(rel[idx+4:])
+			x := rec[0]
+			y := rec[1]
+			rel := rec[3:]
+			if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+				// Renames/copies emit `XY new_path\0old_path\0`; consume old_path.
+				if i+1 < len(records) {
+					i++
+				}
 			}
-			if strings.HasPrefix(rel, ".kodo-worktrees/") {
+			if rel == "" || strings.HasPrefix(rel, ".kodo-worktrees/") {
 				continue
 			}
 			base := filepath.Base(rel)

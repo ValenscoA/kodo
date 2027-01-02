@@ -66,7 +66,7 @@ func gitDirPath(dir string) (string, error) {
 
 // CurrentBranch returns the current git branch or folder name if not a git repo.
 func CurrentBranch(dir string) string {
-	out, err := runGit(dir, " symbolic-ref", "--short", "HEAD")
+	out, err := runGit(dir, "symbolic-ref", "--short", "HEAD")
 	if err == nil && strings.TrimSpace(out) != "" {
 		return strings.TrimSpace(out)
 	}

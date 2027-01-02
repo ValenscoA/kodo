@@ -374,3 +374,37 @@ func savePNG(t *testing.T, path string, img *image.RGBA) {
 		t.Fatal(err)
 	}
 }
+
+func TestCachedWorkspaceFiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "alpha.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Workspace = ws
+	engine := agent.NewEngine(cfg, nil)
+	defer engine.CloseAll()
+	app := NewApp(engine)
+
+	got := app.cachedWorkspaceFiles(ws, "", 10)
+	if len(got) != 1 || got[0].RelPath != "alpha.go" {
+		t.Fatalf("expected [alpha.go], got %+v", got)
+	}
+
+	// Add another file; within TTL the cached slice should be served without re-walking.
+	if err := os.WriteFile(filepath.Join(ws, "beta.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cached := app.cachedWorkspaceFiles(ws, "", 10)
+	if len(cached) != 1 {
+		t.Fatalf("expected cached 1-file result within TTL, got %+v", cached)
+	}
+
+	app.InvalidateGitDockCache()
+	refreshed := app.cachedWorkspaceFiles(ws, "", 10)
+	if len(refreshed) != 2 {
+		t.Fatalf("expected 2 files after cache invalidation, got %+v", refreshed)
+	}
+}

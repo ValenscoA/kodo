@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/OpenKodo/kodo/internal/tools"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -185,7 +184,7 @@ func (a *App) buildPaletteItems(c *ui.Context) []paletteItem {
 	if q != "" {
 		fileLimit = 14
 	}
-	for _, f := range tools.ListWorkspaceFilesDetailed(ws, q, fileLimit) {
+	for _, f := range a.cachedWorkspaceFiles(ws, q, fileLimit) {
 		rel := f.RelPath
 		if !matches(rel, "file") {
 			continue

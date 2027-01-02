@@ -1845,8 +1845,8 @@ func (e *Engine) CompactThread(threadID string) {
 		for _, m := range middle {
 			if m.Content != "" {
 				chunk := m.Content
-				if len(chunk) > 600 {
-					chunk = chunk[:600] + "…"
+				if trimmed := truncateRunes(chunk, 600); len(trimmed) < len(chunk) {
+					chunk = trimmed + "…"
 				}
 				fmt.Fprintf(&transcript, "[%s]: %s\n", m.Role, chunk)
 			}
@@ -2212,6 +2212,23 @@ func (e *Engine) SubmitPromptWithFiles(threadID, prompt string, attachedFiles []
 	e.SubmitPromptFull(threadID, prompt, attachedFiles, nil)
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func (e *Engine) SubmitPromptFull(threadID, prompt string, attachedFiles []string, attachments []Attachment) {
 	if strings.TrimSpace(prompt) == "" && len(attachments) == 0 {
 		return
@@ -2231,143 +2248,53 @@ func (e *Engine) SubmitPromptFull(threadID, prompt string, attachedFiles []strin
 	if t.cancel != nil {
 		t.cancel()
 	}
-	ws := t.Workspace
-	host := t.Host
-	turnIdx := len(t.Turns)
-	preMsgCount := len(t.Messages)
-	e.mu.Unlock()
 
-	// Capture atomic PRE-TURN snapshot BEFORE any tool call or edit runs!
-	var preSnap worktree.Checkpoint
-	if host == "" || host == "local" {
-		if cp, err := worktree.CreatePreTurnSnapshot(ws, threadID, fmt.Sprintf("Pre-Turn %d", turnIdx+1), turnIdx, preMsgCount); err == nil {
-			preSnap = cp
-		}
-	}
-	var precomputedGitDiff string
-	for _, rel := range attachedFiles {
-		if rel == "@git-diff" {
-			precomputedGitDiff = worktree.UnifiedDiff(ws, 12000)
-			break
-		}
-	}
-
-	e.mu.Lock()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
 	t.Status = StatusWorking
 	t.UpdatedAt = time.Now()
 	t.LastNotice = ""
 	t.LiveStep = 1
-	t.LiveMaxSteps = 10
-	t.LivePhase = "Routing request…"
+	t.LiveMaxSteps = 35
+	t.LivePhase = "Preparing turn…"
 	t.LiveTPS = 0
 	t.LiveTTFT = 0
-	if len(t.Turns) == 0 && len(prompt) > 0 && (t.Title == "" || t.Title == "New Session" || t.Title == "Workspace Agent" || strings.HasPrefix(t.Title, "Session #")) {
+
+	isFirstTurn := len(t.Turns) == 0
+	if isFirstTurn && len(prompt) > 0 && (t.Title == "" || t.Title == "New Session" || t.Title == "Workspace Agent" || strings.HasPrefix(t.Title, "Session #")) {
 		title := strings.ReplaceAll(strings.TrimSpace(prompt), "\n", " ")
-		if len(title) > 40 {
-			title = title[:40] + "…"
+		if trimmed := truncateRunes(title, 40); len(trimmed) < len(title) {
+			title = trimmed + "…"
 		}
 		t.Title = title
 	}
 
+	ws := t.Workspace
+	host := t.Host
+	turnIdx := len(t.Turns)
+	preMsgCount := len(t.Messages)
+	attachedCopy := append([]string(nil), attachedFiles...)
+	attsCopy := append([]Attachment(nil), attachments...)
+	useDedup := e.Config.ReadCacheDedup
+	var rc *tools.ReadCache
+	if useDedup {
+		rc = t.readCache
+	}
+	memAuto := e.Config.MemoryAutoRetrieve
+	memMax := e.Config.MemoryMaxItems
+	mem := e.Memory
+	var activePTY *PTYTab
+	if len(t.PTYTabs) > 0 && t.ActivePTY >= 0 && t.ActivePTY < len(t.PTYTabs) {
+		activePTY = t.PTYTabs[t.ActivePTY]
+	}
+	var lastTermEntry *TerminalEntry
+	if len(t.TerminalLog) > 0 {
+		last := t.TerminalLog[len(t.TerminalLog)-1]
+		lastTermEntry = &last
+	}
+
 	intent := router.ClassifyIntent(prompt)
-	fullPrompt := prompt
-	if len(t.Turns) == 0 && e.Memory != nil && e.Config.MemoryAutoRetrieve {
-		if brief := e.Memory.RelevantBrief(t.Workspace, e.Config.MemoryMaxItems); brief != "" {
-			fullPrompt = brief + "\n\n" + fullPrompt
-		}
-	}
-	if proto := router.ProtocolBrief(intent); proto != "" {
-		fullPrompt = fullPrompt + "\n\n" + proto
-	}
-	if len(attachedFiles) > 0 {
-		var ctxBuf strings.Builder
-		ctxBuf.WriteString(fullPrompt)
-		ctxBuf.WriteString("\n\n[Attached Workspace Context]\n")
-		for _, rel := range attachedFiles {
-			switch {
-			case rel == "@git-diff":
-				diffOut := strings.TrimSpace(precomputedGitDiff)
-				if diffOut == "" {
-					diffOut = "(working tree clean — no uncommitted git changes)"
-				}
-				fmt.Fprintf(&ctxBuf, "\n--- @git-diff ---\n%s\n", diffOut)
-			case rel == "@terminal":
-				termOut := ""
-				if len(t.PTYTabs) > 0 && t.ActivePTY >= 0 && t.ActivePTY < len(t.PTYTabs) && t.PTYTabs[t.ActivePTY] != nil {
-					termOut = strings.TrimSpace(t.PTYTabs[t.ActivePTY].TailText(3000))
-				}
-				if termOut == "" && len(t.TerminalLog) > 0 {
-					last := t.TerminalLog[len(t.TerminalLog)-1]
-					termOut = fmt.Sprintf("$ %s\n%s", last.Command, last.Output)
-				}
-				if termOut == "" {
-					termOut = "(no recent terminal output)"
-				}
-				fmt.Fprintf(&ctxBuf, "\n--- @terminal ---\n%s\n", termOut)
-			case strings.HasSuffix(rel, "/"):
-				dirRel := strings.TrimSuffix(rel, "/")
-				if res, err := tools.Execute(ctx, t.Workspace, nil, "list_files", fmt.Sprintf(`{"path":%q}`, dirRel)); err == nil {
-					fmt.Fprintf(&ctxBuf, "\n--- %s ---\n%s\n", rel, res.Output)
-				}
-			default:
-				var rc *tools.ReadCache
-				if e.Config.ReadCacheDedup {
-					rc = t.readCache
-				}
-				if res, err := tools.Execute(ctx, t.Workspace, rc, "read_file", fmt.Sprintf(`{"path":%q,"start_line":1,"end_line":220}`, rel)); err == nil {
-					fmt.Fprintf(&ctxBuf, "\n--- %s ---\n%s\n", rel, res.Output)
-				}
-			}
-		}
-		fullPrompt = ctxBuf.String()
-	}
-
-	var parts []gateway.ContentPart
-	hasImages := false
-	for _, att := range attachments {
-		if att.IsImage {
-			if data, err := os.ReadFile(att.Path); err == nil {
-				mType := att.Mime
-				if mType == "" {
-					mType = mime.TypeByExtension(filepath.Ext(att.Path))
-				}
-				if mType == "" {
-					mType = "image/png"
-				}
-				dataURI := fmt.Sprintf("data:%s;base64,%s", mType, base64.StdEncoding.EncodeToString(data))
-				if !hasImages {
-					parts = append(parts, gateway.ContentPart{Type: "text", Text: fullPrompt})
-					hasImages = true
-				}
-				parts = append(parts, gateway.ContentPart{
-					Type:     "image_url",
-					ImageURL: &gateway.ImageURL{URL: dataURI},
-				})
-			}
-		} else {
-			if data, err := os.ReadFile(att.Path); err == nil {
-				txt := string(data)
-				if len(txt) > 6000 {
-					txt = txt[:6000] + "\n… [truncated]"
-				}
-				fullPrompt += fmt.Sprintf("\n\n[Attached File: %s]\n%s\n", att.Name, txt)
-			}
-		}
-	}
-	if hasImages && len(parts) > 0 {
-		parts[0].Text = fullPrompt
-	}
-
 	opts, decision, activeSpec := e.resolveChatOptionsLocked(t, prompt, intent)
-	preMsgCount = len(t.Messages)
-	preSnap.TurnIndex = len(t.Turns)
-	preSnap.MessageCount = preMsgCount
-	if preSnap.ID != "" {
-		t.Checkpoints = append([]worktree.Checkpoint{preSnap}, t.Checkpoints...)
-	}
-
 	turn := &Turn{
 		UserPrompt:      prompt,
 		AttachedFiles:   append([]string(nil), attachedFiles...),
@@ -2377,28 +2304,155 @@ func (e *Engine) SubmitPromptFull(threadID, prompt string, attachedFiles []strin
 		Model:           opts.Model,
 		TierLabel:       decision.TierLabel,
 		RouteReason:     decision.Reason,
-		Snapshot:        preSnap,
 		PreMessageCount: preMsgCount,
 		CreatedAt:       time.Now(),
 	}
 	t.ActiveModel = opts.Model
 	t.ActiveTier = decision.TierLabel
 	t.Turns = append(t.Turns, turn)
-	if hasImages {
-		t.Messages = append(t.Messages, gateway.Message{Role: "user", Content: fullPrompt, Parts: parts})
-	} else {
-		t.Messages = append(t.Messages, gateway.Message{Role: "user", Content: fullPrompt})
-	}
 	gw := e.Gateway
 	e.persistLocked()
 	e.mu.Unlock()
 	e.notify()
 
-	if activeSpec.IsMedia() {
-		go e.runMediaTurn(ctx, t, turn, activeSpec, opts, gw)
-		return
-	}
-	go e.runLoop(ctx, t, turn, intent, opts, decision, gw)
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+
+		// Capture atomic PRE-TURN snapshot and attached workspace context off the UI thread.
+		var preSnap worktree.Checkpoint
+		if host == "" || host == "local" {
+			if cp, err := worktree.CreatePreTurnSnapshot(ws, threadID, fmt.Sprintf("Pre-Turn %d", turnIdx+1), turnIdx, preMsgCount); err == nil {
+				preSnap = cp
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		var precomputedGitDiff string
+		for _, rel := range attachedCopy {
+			if rel == "@git-diff" {
+				if host == "" || host == "local" {
+					precomputedGitDiff = worktree.UnifiedDiff(ws, 12000)
+				}
+				break
+			}
+		}
+
+		fullPrompt := prompt
+		if isFirstTurn && mem != nil && memAuto {
+			if brief := mem.RelevantBrief(ws, memMax); brief != "" {
+				fullPrompt = brief + "\n\n" + fullPrompt
+			}
+		}
+		if proto := router.ProtocolBrief(intent); proto != "" {
+			fullPrompt = fullPrompt + "\n\n" + proto
+		}
+		if len(attachedCopy) > 0 {
+			var ctxBuf strings.Builder
+			ctxBuf.WriteString(fullPrompt)
+			ctxBuf.WriteString("\n\n[Attached Workspace Context]\n")
+			for _, rel := range attachedCopy {
+				switch {
+				case rel == "@git-diff":
+					diffOut := strings.TrimSpace(precomputedGitDiff)
+					if diffOut == "" {
+						diffOut = "(working tree clean — no uncommitted git changes)"
+					}
+					fmt.Fprintf(&ctxBuf, "\n--- @git-diff ---\n%s\n", diffOut)
+				case rel == "@terminal":
+					termOut := ""
+					if activePTY != nil {
+						termOut = strings.TrimSpace(activePTY.TailText(3000))
+					}
+					if termOut == "" && lastTermEntry != nil {
+						termOut = fmt.Sprintf("$ %s\n%s", lastTermEntry.Command, lastTermEntry.Output)
+					}
+					if termOut == "" {
+						termOut = "(no recent terminal output)"
+					}
+					fmt.Fprintf(&ctxBuf, "\n--- @terminal ---\n%s\n", termOut)
+				case strings.HasSuffix(rel, "/"):
+					dirRel := strings.TrimSuffix(rel, "/")
+					if res, err := tools.Execute(ctx, ws, nil, "list_files", fmt.Sprintf(`{"path":%q}`, dirRel)); err == nil {
+						fmt.Fprintf(&ctxBuf, "\n--- %s ---\n%s\n", rel, res.Output)
+					}
+				default:
+					if res, err := tools.Execute(ctx, ws, rc, "read_file", fmt.Sprintf(`{"path":%q,"start_line":1,"end_line":220}`, rel)); err == nil {
+						fmt.Fprintf(&ctxBuf, "\n--- %s ---\n%s\n", rel, res.Output)
+					}
+				}
+			}
+			fullPrompt = ctxBuf.String()
+		}
+
+		var parts []gateway.ContentPart
+		hasImages := false
+		for _, att := range attsCopy {
+			if att.IsImage {
+				if data, err := os.ReadFile(att.Path); err == nil {
+					mType := att.Mime
+					if mType == "" {
+						mType = mime.TypeByExtension(filepath.Ext(att.Path))
+					}
+					if mType == "" {
+						mType = "image/png"
+					}
+					dataURI := fmt.Sprintf("data:%s;base64,%s", mType, base64.StdEncoding.EncodeToString(data))
+					if !hasImages {
+						parts = append(parts, gateway.ContentPart{Type: "text", Text: fullPrompt})
+						hasImages = true
+					}
+					parts = append(parts, gateway.ContentPart{
+						Type:     "image_url",
+						ImageURL: &gateway.ImageURL{URL: dataURI},
+					})
+				}
+			} else {
+				if data, err := os.ReadFile(att.Path); err == nil {
+					txt := string(data)
+					if trimmed := truncateRunes(txt, 6000); len(trimmed) < len(txt) {
+						txt = trimmed + "\n… [truncated]"
+					}
+					fullPrompt += fmt.Sprintf("\n\n[Attached File: %s]\n%s\n", att.Name, txt)
+				}
+			}
+		}
+		if hasImages && len(parts) > 0 {
+			parts[0].Text = fullPrompt
+		}
+
+		e.mu.Lock()
+		if ctx.Err() != nil {
+			e.mu.Unlock()
+			return
+		}
+		curMsgCount := len(t.Messages)
+		preSnap.TurnIndex = turnIdx
+		preSnap.MessageCount = curMsgCount
+		turn.Snapshot = preSnap
+		turn.PreMessageCount = curMsgCount
+		if preSnap.ID != "" {
+			t.Checkpoints = append([]worktree.Checkpoint{preSnap}, t.Checkpoints...)
+		}
+		if hasImages {
+			t.Messages = append(t.Messages, gateway.Message{Role: "user", Content: fullPrompt, Parts: parts})
+		} else {
+			t.Messages = append(t.Messages, gateway.Message{Role: "user", Content: fullPrompt})
+		}
+		t.LivePhase = "Routing request…"
+		e.persistLocked()
+		e.mu.Unlock()
+		e.notify()
+
+		if activeSpec.IsMedia() {
+			e.runMediaTurn(ctx, t, turn, activeSpec, opts, gw)
+			return
+		}
+		e.runLoop(ctx, t, turn, intent, opts, decision, gw)
+	}()
 }
 
 // RetryTurn clears an error on a failed turn and retries streaming in-place with the current model/provider
@@ -2592,6 +2646,7 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 		}
 	}
 	const maxSteps = 35
+	completed := false
 
 	for step := 0; step < maxSteps; step++ {
 		e.mu.Lock()
@@ -2728,6 +2783,7 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 		e.mu.Unlock()
 
 		if len(res.ToolCalls) == 0 {
+			completed = true
 			break
 		}
 
@@ -2751,8 +2807,15 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 
 		needsSeq := false
 		for _, tc := range res.ToolCalls {
-			if tools.NeedsApproval(autonomy, tc.Function.Name, tc.Function.Arguments) || tc.Function.Name == "edit_file" || tc.Function.Name == "run_shell" || tc.Function.Name == "ask_user" {
+			switch tc.Function.Name {
+			case "edit_file", "run_shell", "ask_user", "browser_open", "browser_read", "browser_screenshot":
 				needsSeq = true
+			default:
+				if tools.NeedsApproval(autonomy, tc.Function.Name, tc.Function.Arguments) {
+					needsSeq = true
+				}
+			}
+			if needsSeq {
 				break
 			}
 		}
@@ -2867,7 +2930,7 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 			}
 
 			if tc.Function.Name == "spawn_subagent" {
-				out, err := e.runSubagent(ctx, t.Workspace, rc, opts, gw, tc.Function.Arguments)
+				out, err := e.runSubagentWithHost(ctx, t.Host, t.Workspace, rc, opts, gw, tc.Function.Arguments)
 				execRes = tools.ExecResult{Output: out}
 				toolErr = err
 			} else if tc.Function.Name == "save_memory" {
@@ -3056,12 +3119,24 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 		}
 	}
 
-	files, adds, dels := worktree.DiffSummary(t.Workspace)
+	var files []worktree.DiffStat
+	var adds, dels int
+	if t.Host == "" || t.Host == "local" {
+		files, adds, dels = worktree.DiffSummary(t.Workspace)
+	}
 
 	var nextQueued *QueuedPrompt
 	needCompact := false
 
 	e.mu.Lock()
+	if !completed && ctx.Err() == nil {
+		notice := fmt.Sprintf("Reached step limit (%d steps) — send a follow-up to continue.", maxSteps)
+		t.LastNotice = notice
+		if len(turn.Segments) == 0 || turn.Segments[len(turn.Segments)-1].Kind != "text" || strings.TrimSpace(turn.AssistantText) == "" {
+			stepStarted := false
+			appendTurnTextDelta(turn, "_"+notice+"_", &stepStarted)
+		}
+	}
 	t.ChangedFiles = files
 	t.AddLines = adds
 	t.DelLines = dels
@@ -3125,6 +3200,10 @@ func (e *Engine) runLoop(ctx context.Context, t *Thread, turn *Turn, intent stri
 }
 
 func (e *Engine) runSubagent(ctx context.Context, workspace string, rc *tools.ReadCache, parentOpts gateway.ChatOptions, gw *gateway.Client, argsJSON string) (string, error) {
+	return e.runSubagentWithHost(ctx, "", workspace, rc, parentOpts, gw, argsJSON)
+}
+
+func (e *Engine) runSubagentWithHost(ctx context.Context, host, workspace string, rc *tools.ReadCache, parentOpts gateway.ChatOptions, gw *gateway.Client, argsJSON string) (string, error) {
 	var a struct {
 		Role string `json:"role"`
 		Task string `json:"task"`
@@ -3168,13 +3247,32 @@ func (e *Engine) runSubagent(ctx context.Context, workspace string, rc *tools.Re
 				msgs = append(msgs, gateway.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: "ERROR: tool " + tc.Function.Name + " is not available to read-only sub-agents."})
 				continue
 			}
-			execRes, toolErr := tools.Execute(subCtx, workspace, rc, tc.Function.Name, tc.Function.Arguments)
-			out := execRes.Output
+			var out string
+			var toolErr error
+			if host != "" && host != "local" && tc.Function.Name != "read_skill" {
+				var parsed map[string]any
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &parsed)
+				out, toolErr = remote.ExecuteTool(subCtx, host, workspace, tc.Function.Name, parsed)
+			} else {
+				execRes, err := tools.Execute(subCtx, workspace, rc, tc.Function.Name, tc.Function.Arguments)
+				out = execRes.Output
+				toolErr = err
+			}
 			if toolErr != nil {
 				out = "ERROR: " + toolErr.Error()
 			}
 			msgs = append(msgs, gateway.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: out})
 		}
+	}
+
+	// Final tool-free synthesis step so findings gathered during step 4 are never discarded.
+	msgs = append(msgs, gateway.Message{
+		Role:    "user",
+		Content: "Summarize your exact findings (file paths, line numbers, symbols) from the tool outputs above in <=250 words.",
+	})
+	finalRes, err := gw.StreamChatWithOptions(subCtx, subOpts, msgs, nil, gateway.StreamCallbacks{})
+	if err == nil && strings.TrimSpace(finalRes.Content) != "" {
+		return fmt.Sprintf("[Sub-Agent: %s]\n%s", a.Role, finalRes.Content), nil
 	}
 	return fmt.Sprintf("[Sub-Agent: %s] completed exploration.", a.Role), nil
 }

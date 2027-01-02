@@ -118,7 +118,7 @@ func (a *App) buildRefEntries(ws, query string) []refEntry {
 	}
 
 	// 2. Workspace Files & Distinct Parent Folders
-	files := tools.ListWorkspaceFilesDetailed(ws, q, 22)
+	files := a.cachedWorkspaceFiles(ws, q, 22)
 	seenDirs := map[string]bool{}
 	for _, f := range files {
 		dir := filepath.Dir(f.RelPath)

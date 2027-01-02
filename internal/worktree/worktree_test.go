@@ -3,6 +3,7 @@ package worktree
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -53,5 +54,60 @@ func TestDirBackupRollbackPreservesFilesBeyondBackupCap(t *testing.T) {
 		if err != nil || string(got) != want {
 			t.Fatalf("expected %s preserved (%q), got %q err=%v", filepath.Base(p), want, string(got), err)
 		}
+	}
+}
+
+func TestCurrentBranchAndInspectGitStatusSpacesAndUnicode(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	run("init", "-b", "feat/test-branch")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(dir, "old file.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "old file.txt")
+	run("commit", "-m", "init")
+
+	if got := CurrentBranch(dir); got != "feat/test-branch" {
+		t.Fatalf("expected CurrentBranch=feat/test-branch, got %q", got)
+	}
+
+	run("mv", "old file.txt", "new file.txt")
+	if err := os.WriteFile(filepath.Join(dir, "café résumé.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "café résumé.txt")
+	if err := os.WriteFile(filepath.Join(dir, "hello world.txt"), []byte("three\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := InspectGitStatus(dir)
+	if !st.IsRepo || st.Branch != "feat/test-branch" {
+		t.Fatalf("unexpected git status header: %+v", st)
+	}
+	staged := map[string]string{}
+	for _, f := range st.Staged {
+		staged[f.Path] = f.Code
+	}
+	if staged["new file.txt"] != "R" || staged["café résumé.txt"] != "A" {
+		t.Fatalf("expected unquoted spaced/unicode staged paths, got %+v", st.Staged)
+	}
+	foundUntracked := false
+	for _, f := range st.Unstaged {
+		if f.Path == "hello world.txt" && f.Code == "?" {
+			foundUntracked = true
+		}
+	}
+	if !foundUntracked {
+		t.Fatalf("expected untracked 'hello world.txt', got %+v", st.Unstaged)
 	}
 }

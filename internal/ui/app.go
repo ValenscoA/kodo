@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OpenKodo/kodo/internal/agent"
+	"github.com/OpenKodo/kodo/internal/tools"
 	"github.com/OpenKodo/kodo/internal/update"
 	"github.com/OpenKodo/kodo/internal/worktree"
 	"github.com/egoist/mygo"
@@ -295,6 +296,11 @@ type App struct {
 	cachedRollbackAt        time.Time
 	cachedRollbackLoading   string
 	cachedRollbackFiles     []worktree.DiffStat
+	cachedWSFilesKey        string
+	cachedWSFilesWS         string
+	cachedWSFilesAt         time.Time
+	cachedWSFilesLoading    string
+	cachedWSFiles           []tools.WorkspaceFileInfo
 
 	Media *MediaCache
 }
@@ -377,6 +383,7 @@ func (a *App) InvalidateGitDockCache() {
 	a.cachedExplorerKey = ""
 	a.cachedPreviewKey = ""
 	a.cachedRollbackKey = ""
+	a.cachedWSFilesKey = ""
 }
 
 func (a *App) gitDockCacheSignature(ws string, t *agent.Thread) string {
@@ -610,6 +617,45 @@ func (a *App) cachedRollbackPreview(ws string, cp worktree.Checkpoint) []worktre
 		}()
 	}
 	return a.cachedRollbackFiles
+}
+
+func (a *App) cachedWorkspaceFiles(ws, query string, maxResults int) []tools.WorkspaceFileInfo {
+	if strings.TrimSpace(ws) == "" {
+		return nil
+	}
+	sig := fmt.Sprintf("%s|%s|%d", ws, strings.ToLower(strings.TrimSpace(query)), maxResults)
+	if a.cachedWSFilesKey == sig && time.Since(a.cachedWSFilesAt) < 3*time.Second {
+		return a.cachedWSFiles
+	}
+	if a.win == nil {
+		a.cachedWSFiles = tools.ListWorkspaceFilesDetailed(ws, query, maxResults)
+		a.cachedWSFilesKey = sig
+		a.cachedWSFilesWS = ws
+		a.cachedWSFilesAt = time.Now()
+		return a.cachedWSFiles
+	}
+	if a.cachedWSFilesWS != ws {
+		a.cachedWSFiles = nil
+		a.cachedWSFilesWS = ws
+	}
+	if a.cachedWSFilesLoading != sig {
+		a.cachedWSFilesLoading = sig
+		go func() {
+			files := tools.ListWorkspaceFilesDetailed(ws, query, maxResults)
+			a.DispatchUI(func() {
+				if a.cachedWSFilesWS == ws || a.cachedWSFilesWS == "" {
+					a.cachedWSFiles = files
+					a.cachedWSFilesKey = sig
+					a.cachedWSFilesWS = ws
+					a.cachedWSFilesAt = time.Now()
+				}
+				if a.cachedWSFilesLoading == sig {
+					a.cachedWSFilesLoading = ""
+				}
+			})
+		}()
+	}
+	return a.cachedWSFiles
 }
 
 // runAsyncGit runs a Git mutation off the UI thread, refreshes thread diff stats in the background,
